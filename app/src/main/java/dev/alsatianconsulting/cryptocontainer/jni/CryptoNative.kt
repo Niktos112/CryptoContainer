@@ -83,6 +83,8 @@ object CryptoNative {
         password: ByteArray,
         pim: Int,
         hidden: Boolean,
-        readOnly: Boolean
+        readOnly: Boolean,
+        protectionPassword: ByteArray,
+        protectionPim: Int
     ): Long
 }

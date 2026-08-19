@@ -113,7 +113,9 @@ class UsbDriveManager(private val context: Context) {
         password: CharArray,
         pim: Int,
         hidden: Boolean,
-        readOnly: Boolean
+        readOnly: Boolean,
+        protectionPassword: CharArray? = null,
+        protectionPim: Int = 0
     ): Int = withContext(Dispatchers.IO) {
         _state.value = UsbDriveState.Unlocking
 
@@ -125,6 +127,8 @@ class UsbDriveManager(private val context: Context) {
 
         val passwordBytes = charArrayToUtf8Bytes(password)
         password.fill('\u0000')
+        val protectionPasswordBytes = protectionPassword?.let { charArrayToUtf8Bytes(it) } ?: ByteArray(0)
+        protectionPassword?.fill('\u0000')
 
         val handle = try {
             CryptoNative.vcOpenUsbDrive(
@@ -134,10 +138,13 @@ class UsbDriveManager(private val context: Context) {
                 password     = passwordBytes,
                 pim          = pim,
                 hidden       = hidden,
-                readOnly     = readOnly
+                readOnly     = readOnly,
+                protectionPassword = protectionPasswordBytes,
+                protectionPim = protectionPim
             )
         } finally {
             passwordBytes.fill(0)
+            protectionPasswordBytes.fill(0)
         }
 
         if (handle <= 0L) {

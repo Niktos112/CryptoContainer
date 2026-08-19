@@ -1,7 +1,9 @@
 package dev.alsatianconsulting.cryptocontainer.ui
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.hardware.usb.UsbDevice
+import android.webkit.MimeTypeMap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +54,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+private fun guessUsbMimeType(fileName: String): String {
+    val ext = fileName.substringAfterLast('.', "").lowercase()
+    if (ext.isBlank()) return "application/octet-stream"
+    return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+}
+
 @Composable
 fun UsbDriveScreen(
     modifier: Modifier = Modifier,
@@ -92,9 +100,12 @@ fun UsbDriveScreen(
                     name          = s.name,
                     hasPermission = usbDriveManager.hasPermission(s.device),
                     onRequestPermission = { usbDriveManager.requestPermission(s.device) },
-                    onMount = { password, pim, hidden, readOnly ->
+                    onMount = { password, pim, hidden, readOnly, protectionPassword, protectionPim ->
                         scope.launch {
-                            usbDriveManager.mount(s.device, password, pim, hidden, readOnly)
+                            usbDriveManager.mount(
+                                s.device, password, pim, hidden, readOnly,
+                                protectionPassword, protectionPim
+                            )
                         }
                     }
                 )
@@ -177,7 +188,10 @@ private fun DeviceAttachedCard(
     name: String,
     hasPermission: Boolean,
     onRequestPermission: () -> Unit,
-    onMount: (password: CharArray, pim: Int, hidden: Boolean, readOnly: Boolean) -> Unit
+    onMount: (
+        password: CharArray, pim: Int, hidden: Boolean, readOnly: Boolean,
+        protectionPassword: CharArray?, protectionPim: Int
+    ) -> Unit
 ) {
     var showUnlockDialog by remember { mutableStateOf(false) }
 
@@ -207,9 +221,9 @@ private fun DeviceAttachedCard(
     if (showUnlockDialog) {
         UnlockDialog(
             onDismiss = { showUnlockDialog = false },
-            onConfirm = { password, pim, hidden, readOnly ->
+            onConfirm = { password, pim, hidden, readOnly, protectionPassword, protectionPim ->
                 showUnlockDialog = false
-                onMount(password, pim, hidden, readOnly)
+                onMount(password, pim, hidden, readOnly, protectionPassword, protectionPim)
             }
         )
     }
@@ -218,12 +232,22 @@ private fun DeviceAttachedCard(
 @Composable
 private fun UnlockDialog(
     onDismiss: () -> Unit,
-    onConfirm: (password: CharArray, pim: Int, hidden: Boolean, readOnly: Boolean) -> Unit
+    onConfirm: (
+        password: CharArray, pim: Int, hidden: Boolean, readOnly: Boolean,
+        protectionPassword: CharArray?, protectionPim: Int
+    ) -> Unit
 ) {
     var passwordText by remember { mutableStateOf("") }
     var pimText      by remember { mutableStateOf("") }
     var hidden       by remember { mutableStateOf(false) }
     var readOnly     by remember { mutableStateOf(false) }
+    var protectHidden      by remember { mutableStateOf(false) }
+    var protectionPassword by remember { mutableStateOf("") }
+    var protectionPimText  by remember { mutableStateOf("") }
+
+    // Hidden-volume protection only applies when opening the OUTER volume writable —
+    // matches the constraint enforced natively in vcOpenUsbDrive.
+    val protectionEligible = !hidden && !readOnly
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -249,7 +273,10 @@ private fun UnlockDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Hidden volume")
-                    Switch(checked = hidden, onCheckedChange = { hidden = it })
+                    Switch(checked = hidden, onCheckedChange = {
+                        hidden = it
+                        if (hidden) protectHidden = false
+                    })
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -257,7 +284,42 @@ private fun UnlockDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Read-only")
-                    Switch(checked = readOnly, onCheckedChange = { readOnly = it })
+                    Switch(checked = readOnly, onCheckedChange = {
+                        readOnly = it
+                        if (readOnly) protectHidden = false
+                    })
+                }
+                if (protectionEligible) {
+                    HorizontalDivider()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Protect hidden volume")
+                        Switch(checked = protectHidden, onCheckedChange = { protectHidden = it })
+                    }
+                    Text(
+                        "Opening the outer volume writable can overwrite hidden-volume data. " +
+                            "Enter the hidden volume's password to protect it from being overwritten.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    if (protectHidden) {
+                        SecureTextField(
+                            value         = protectionPassword,
+                            onValueChange = { protectionPassword = it },
+                            label         = "Hidden volume password",
+                            modifier      = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value         = protectionPimText,
+                            onValueChange = { protectionPimText = it.filter { c -> c.isDigit() } },
+                            label         = { Text("Hidden volume PIM (0 = default)") },
+                            singleLine    = true,
+                            modifier      = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
         },
@@ -265,10 +327,20 @@ private fun UnlockDialog(
             Button(
                 onClick = {
                     val pim = pimText.toIntOrNull() ?: 0
-                    onConfirm(passwordText.toCharArray(), pim, hidden, readOnly)
+                    val useProtection = protectionEligible && protectHidden && protectionPassword.isNotEmpty()
+                    onConfirm(
+                        passwordText.toCharArray(),
+                        pim,
+                        hidden,
+                        readOnly,
+                        if (useProtection) protectionPassword.toCharArray() else null,
+                        if (useProtection) protectionPimText.toIntOrNull() ?: 0 else 0
+                    )
                     passwordText = ""
+                    protectionPassword = ""
                 },
-                enabled = passwordText.isNotEmpty()
+                enabled = passwordText.isNotEmpty() &&
+                    (!protectionEligible || !protectHidden || protectionPassword.isNotEmpty())
             ) { Text("Unlock") }
         },
         dismissButton = {
@@ -317,6 +389,7 @@ private fun UsbFileBrowser(
     var statusMsg   by remember { mutableStateOf<String?>(null) }
     var exporting   by remember { mutableStateOf(false) }
     var importing   by remember { mutableStateOf(false) }
+    var opening     by remember { mutableStateOf(false) }
     val scope       = rememberCoroutineScope()
     val context     = LocalContext.current
 
@@ -543,6 +616,40 @@ private fun UsbFileBrowser(
                         style    = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.weight(1f)
                     )
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                opening = true
+                                exportDir.mkdirs()
+                                val safeName = sanitizeFileName(name.trimEnd('/'), "file")
+                                val dest = File(exportDir, "open-${System.currentTimeMillis()}-$safeName")
+                                val rc = withContext(Dispatchers.IO) {
+                                    usbDriveManager.readFile(fullPath, dest.absolutePath)
+                                }
+                                opening = false
+                                if (rc == 0) {
+                                    val uri = FileProvider.getUriForFile(
+                                        context, "${context.packageName}.fileprovider", dest
+                                    )
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(uri, guessUsbMimeType(safeName))
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    try {
+                                        context.startActivity(Intent.createChooser(intent, "Open with").apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        })
+                                    } catch (_: ActivityNotFoundException) {
+                                        statusMsg = "Open failed: no app can open this file type"
+                                    }
+                                } else {
+                                    statusMsg = "Open failed ($rc)"
+                                }
+                            }
+                        },
+                        enabled = !opening
+                    ) { Text("Open") }
                 }
             }
         }

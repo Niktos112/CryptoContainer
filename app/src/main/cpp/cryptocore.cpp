@@ -2803,6 +2803,7 @@ static jlong tryOpenUsbVolume(
         const std::vector<uint8_t>& frontData, const std::vector<uint8_t>& backData,
         shared_ptr<VeraCrypt::VolumePassword> pwd, jint pim,
         VeraCrypt::VolumeProtection::Enum protection,
+        shared_ptr<VeraCrypt::VolumePassword> protectionPwd, jint protectionPim,
         VeraCrypt::VolumeType::Enum vtype,
         jboolean hidden, jboolean readOnly) {
 
@@ -2837,7 +2838,7 @@ static jlong tryOpenUsbVolume(
     auto usbVol = make_shared<UsbVolume>();
     try {
         openVolumeVeraOrTrueCrypt(usbVol, headerFile, pwd, pim, protection,
-                                  shared_ptr<VeraCrypt::VolumePassword>(), 0, vtype);
+                                  protectionPwd, protectionPim, vtype);
     } catch (const VeraCrypt::SystemException& e) {
         ::close(memFd);
         if (e.GetErrorCode() == ECANCELED || isCancelRequested()) return cancelRc();
@@ -2956,7 +2957,9 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
         jbyteArray password,
         jint    pim,
         jboolean hidden,
-        jboolean readOnly) {
+        jboolean readOnly,
+        jbyteArray protectionPassword,
+        jint    protectionPim) {
 
     if (!sectorReader || totalSectors <= 0 || sectorSize <= 0) return 0;
     if (throwIfCanceled()) return cancelRc();
@@ -2995,9 +2998,22 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
     std::fill(pwdBytes.begin(), pwdBytes.end(), 0);
     if (!pwd || pwd->Size() < 1) return 0;
 
-    VeraCrypt::VolumeProtection::Enum protection =
-        (bool)readOnly ? VeraCrypt::VolumeProtection::ReadOnly
-                       : VeraCrypt::VolumeProtection::None;
+    // Hidden-volume protection: only meaningful when opening the OUTER volume
+    // writable. Mirrors the logic in openVolumeHandleFromFd() for file/fd volumes.
+    auto protectionPwdBytes = jbytes(env, protectionPassword);
+    shared_ptr<VeraCrypt::VolumePassword> protectionPwd;
+    VeraCrypt::VolumeProtection::Enum protection = VeraCrypt::VolumeProtection::None;
+    jint effectiveProtectionPim = protectionPim > 0 ? protectionPim : 0;
+    if ((bool)readOnly) {
+        protection = VeraCrypt::VolumeProtection::ReadOnly;
+    } else if (!(bool)hidden && !protectionPwdBytes.empty()) {
+        protectionPwd = make_shared<VeraCrypt::VolumePassword>(protectionPwdBytes.data(), protectionPwdBytes.size());
+        std::fill(protectionPwdBytes.begin(), protectionPwdBytes.end(), 0);
+        if (!protectionPwd || protectionPwd->Size() < 1) return 0;
+        protection = VeraCrypt::VolumeProtection::HiddenVolumeReadOnly;
+    } else {
+        std::fill(protectionPwdBytes.begin(), protectionPwdBytes.end(), 0);
+    }
     VeraCrypt::VolumeType::Enum vtype =
         (bool)hidden ? VeraCrypt::VolumeType::Hidden
                      : VeraCrypt::VolumeType::Normal;
@@ -3026,7 +3042,9 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
         result = tryOpenUsbVolume(env, sectorReader, readMethod, writeMethod,
                                   p.startLba, p.sectorCount, sectorSize,
                                   partFront, partBack,
-                                  pwd, pim, protection, vtype, hidden, readOnly);
+                                  pwd, pim, protection,
+                                  protectionPwd, effectiveProtectionPim,
+                                  vtype, hidden, readOnly);
         if (result > 0) return result;
         if (result == VC_ERR_OPEN_PASSWORD) continue;
         return result;
@@ -3038,7 +3056,9 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
     result = tryOpenUsbVolume(env, sectorReader, readMethod, writeMethod,
                               0, totalSectors, sectorSize,
                               diskFront, diskBack,
-                              pwd, pim, protection, vtype, hidden, readOnly);
+                              pwd, pim, protection,
+                              protectionPwd, effectiveProtectionPim,
+                              vtype, hidden, readOnly);
     if (result > 0) return result;
 
     LOGE("vcOpenUsbDrive: no VeraCrypt volume found (tried %zu partition(s) + whole-drive)",
