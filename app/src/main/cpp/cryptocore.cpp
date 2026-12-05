@@ -112,6 +112,11 @@ struct VcBlockDevice {
 };
 
 struct HandleState {
+    // Serialises every filesystem operation on this handle. The bundled exFAT / NTFS /
+    // FatFs libraries are not thread-safe, and vcClose() must never run while another
+    // thread (thumbnail loader, media stream, file browser) is inside them.
+    std::mutex opMutex;
+    bool closed = false;
     bool hidden = false;
     bool readOnly = false;
     FsType fs = FsType::Unknown;
@@ -139,7 +144,7 @@ VcBlockDevice* vcFatGetDrive(BYTE pdrv);
 extern "C" int vcShouldCancelCurrentOperation();
 
 namespace {
-std::unordered_map<long, std::unique_ptr<HandleState>> g_handles;
+std::unordered_map<long, shared_ptr<HandleState>> g_handles;
 std::mutex g_mutex;
 long g_nextHandle = 1;
 
@@ -165,12 +170,23 @@ long addHandle(std::unique_ptr<HandleState> state) {
     return h;
 }
 
-HandleState* getHandle(long h) {
+shared_ptr<HandleState> getHandleShared(long h) {
     std::lock_guard<std::mutex> lg(g_mutex);
     auto it = g_handles.find(h);
     if (it == g_handles.end()) return nullptr;
-    return it->second.get();
+    return it->second;
 }
+
+// Keeps the HandleState alive (shared_ptr) and holds its operation lock for the whole
+// JNI call, so a concurrent vcClose() cannot free state that is still in use.
+struct HandleGuard {
+    shared_ptr<HandleState> keep;
+    std::unique_lock<std::mutex> lock;
+    explicit HandleGuard(long h) : keep(getHandleShared(h)) {
+        if (keep) lock = std::unique_lock<std::mutex>(keep->opMutex);
+    }
+    HandleState* get() const { return (keep && !keep->closed) ? keep.get() : nullptr; }
+};
 
 void dropHandle(long h) {
     std::lock_guard<std::mutex> lg(g_mutex);
@@ -1370,9 +1386,10 @@ struct NtfsListCtx {
 };
 
 static int ntfs_filldir_cb(void* dirent, const ntfschar* name, const int name_len,
-                           const int /*name_type*/, const s64 /*pos*/, const MFT_REF /*mref*/, const unsigned dt_type) {
+                           const int name_type, const s64 /*pos*/, const MFT_REF /*mref*/, const unsigned dt_type) {
     auto* ctx = static_cast<NtfsListCtx*>(dirent);
     if (!ctx || !ctx->out) return 0;
+    if (name_type == FILE_NAME_DOS) return 0;   // skip 8.3 alias duplicates
     char* utf8 = nullptr;
     int len = ntfs_ucstombs(name, name_len, &utf8, 0);
     if (len < 0 || !utf8) return 0;
@@ -1402,6 +1419,295 @@ int listNtfs(HandleState& hs, const std::string& path, std::vector<std::string>&
     ntfs_inode_close(ni);
     if (rc != 0) return -errno;
     return 0;
+}
+
+// ── Detailed listing + random-access reads (media gallery / streaming) ────────
+//
+// vcList() only returns names. The gallery needs size + modification time to sort
+// and to serve ranged reads, and it must be able to read *part* of a file (EXIF
+// thumbnail, MP4 moov atom, a single video frame, a seek target) without decrypting
+// and copying the whole file to disk like vcReadFile() does.
+
+struct DetailedEntry {
+    bool isDir = false;
+    int64_t size = 0;
+    int64_t mtimeSec = 0;
+    std::string name;
+};
+
+static int64_t civilToUnixDays(int y, unsigned m, unsigned d) {
+    y -= m <= 2 ? 1 : 0;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned mp = m > 2 ? m - 3 : m + 9;
+    const unsigned doy = (153 * mp + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+// FAT timestamps are local wall-clock time without a zone; treat them as UTC.
+static int64_t fatTimeToUnix(WORD fdate, WORD ftime) {
+    if (fdate == 0) return 0;
+    const int year = 1980 + ((fdate >> 9) & 0x7F);
+    const unsigned month = (fdate >> 5) & 0x0F;
+    const unsigned day = fdate & 0x1F;
+    if (month < 1 || month > 12 || day < 1) return 0;
+    const int64_t days = civilToUnixDays(year, month, day);
+    return days * 86400 + ((ftime >> 11) & 0x1F) * 3600 + ((ftime >> 5) & 0x3F) * 60 + (ftime & 0x1F) * 2;
+}
+
+static int64_t ntfsTimeToUnix(sle64 t) {
+    const int64_t raw = sle64_to_cpu(t);
+    const int64_t kEpochDiff = 116444736000000000LL;   // 1601 -> 1970 in 100ns units
+    if (raw <= kEpochDiff) return 0;
+    return (raw - kEpochDiff) / 10000000LL;
+}
+
+static int listDetailedFat(HandleState& hs, const std::string& path, std::vector<DetailedEntry>& out) {
+    if (!hs.fatMounted) return -EINVAL;
+    DIR dir{};
+    FILINFO info{};
+    const std::string fp = fatDrivePath(hs.fatDrive, path);
+    FRESULT fr = f_opendir(&dir, fp.c_str());
+    if (fr != FR_OK) return fatResultToErrno(fr);
+    while (true) {
+        fr = f_readdir(&dir, &info);
+        if (fr != FR_OK) {
+            f_closedir(&dir);
+            return fatResultToErrno(fr);
+        }
+        if (info.fname[0] == '\0') break;
+        std::string name(info.fname);
+        if (name == "." || name == "..") continue;
+        DetailedEntry e;
+        e.isDir = (info.fattrib & AM_DIR) != 0;
+        e.size = e.isDir ? 0 : static_cast<int64_t>(info.fsize);
+        e.mtimeSec = fatTimeToUnix(info.fdate, info.ftime);
+        e.name = std::move(name);
+        out.push_back(std::move(e));
+    }
+    f_closedir(&dir);
+    return 0;
+}
+
+static int listDetailedExfat(HandleState& hs, const std::string& path, std::vector<DetailedEntry>& out) {
+    if (!hs.exfatMounted) return -EINVAL;
+    const std::string p = normalizePath(path);
+    struct exfat_node* node = nullptr;
+    int rc = exfat_lookup(&hs.exfatFs, &node, p.c_str());
+    if (rc != 0) return rc;
+    if (!(node->attrib & EXFAT_ATTRIB_DIR)) {
+        exfat_put_node(&hs.exfatFs, node);
+        return -ENOTDIR;
+    }
+    struct exfat_iterator it;
+    rc = exfat_opendir(&hs.exfatFs, node, &it);
+    if (rc != 0) {
+        exfat_put_node(&hs.exfatFs, node);
+        return rc;
+    }
+    struct exfat_node* child;
+    while ((child = exfat_readdir(&it)) != nullptr) {
+        char name[EXFAT_UTF8_NAME_BUFFER_MAX];
+        exfat_get_name(child, name);
+        DetailedEntry e;
+        e.isDir = (child->attrib & EXFAT_ATTRIB_DIR) != 0;
+        e.size = e.isDir ? 0 : static_cast<int64_t>(child->size);
+        e.mtimeSec = static_cast<int64_t>(child->mtime);
+        e.name = name;
+        out.push_back(std::move(e));
+        exfat_put_node(&hs.exfatFs, child);
+    }
+    exfat_closedir(&hs.exfatFs, &it);
+    exfat_put_node(&hs.exfatFs, node);
+    return 0;
+}
+
+struct NtfsRawEntry {
+    std::string name;
+    MFT_REF mref;
+    bool isDir;
+};
+struct NtfsRawCtx {
+    std::vector<NtfsRawEntry>* out;
+};
+
+static int ntfs_collect_cb(void* dirent, const ntfschar* name, const int name_len,
+                           const int name_type, const s64 /*pos*/, const MFT_REF mref,
+                           const unsigned dt_type) {
+    auto* ctx = static_cast<NtfsRawCtx*>(dirent);
+    if (!ctx || !ctx->out) return 0;
+    // Every long NTFS name usually also has an 8.3 "DOS" alias entry. Showing both would
+    // list each file twice (IMG_20240101_101010.jpg and IMG_20~1.JPG).
+    if (name_type == FILE_NAME_DOS) return 0;
+    char* utf8 = nullptr;
+    int len = ntfs_ucstombs(name, name_len, &utf8, 0);
+    if (len < 0 || !utf8) return 0;
+    std::string entry(utf8, static_cast<size_t>(len));
+    ntfs_free(utf8);
+    if (entry == "." || entry == "..") return 0;
+    ctx->out->push_back({std::move(entry), mref, dt_type == NTFS_DT_DIR});
+    return 0;
+}
+
+static int listDetailedNtfs(HandleState& hs, const std::string& path, std::vector<DetailedEntry>& out) {
+    if (!hs.ntfsVol) return -EINVAL;
+    const std::string p = normalizePath(path);
+    ntfs_inode* dirNi = ntfs_pathname_to_inode(hs.ntfsVol, nullptr, p.c_str());
+    if (!dirNi) return -errno;
+    if (!(dirNi->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+        ntfs_inode_close(dirNi);
+        return -ENOTDIR;
+    }
+    // Phase 1: enumerate names only. Opening other inodes from inside the readdir
+    // callback would re-enter the NTFS index/inode caches mid-iteration.
+    std::vector<NtfsRawEntry> raw;
+    NtfsRawCtx ctx{&raw};
+    s64 pos = 0;
+    int rc = ntfs_readdir(dirNi, &pos, &ctx, ntfs_collect_cb);
+    ntfs_inode_close(dirNi);
+    if (rc != 0) return -errno;
+
+    // Phase 2: fetch size + mtime for each entry.
+    out.reserve(out.size() + raw.size());
+    for (auto& r : raw) {
+        DetailedEntry e;
+        e.isDir = r.isDir;
+        e.name = std::move(r.name);
+        ntfs_inode* ni = ntfs_inode_open(hs.ntfsVol, MREF(r.mref));
+        if (ni) {
+            e.mtimeSec = ntfsTimeToUnix(ni->last_data_change_time);
+            if (!e.isDir) {
+                ntfs_attr* na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+                if (na) {
+                    e.size = na->data_size;
+                    ntfs_attr_close(na);
+                }
+            }
+            ntfs_inode_close(ni);
+        }
+        out.push_back(std::move(e));
+    }
+    return 0;
+}
+
+static int listDetailed(HandleState& hs, const std::string& path, std::vector<DetailedEntry>& out) {
+    if (hs.fs == FsType::ExFat && hs.exfatMounted) return listDetailedExfat(hs, path, out);
+    if (hs.fs == FsType::Fat && hs.fatMounted) return listDetailedFat(hs, path, out);
+    if (hs.fs == FsType::Ntfs && hs.ntfsMounted) return listDetailedNtfs(hs, path, out);
+    return -ENOTSUP;
+}
+
+// Reads up to `len` bytes of the file at `path` starting at `offset`.
+// Returns the number of bytes read (0 at/after EOF) or a negative errno.
+// `*sizeOut` receives the file size. With len == 0 only the size is looked up.
+static int readRangeExfat(HandleState& hs, const std::string& path, int64_t offset,
+                          uint8_t* dst, size_t len, int64_t* sizeOut) {
+    const std::string p = normalizePath(path);
+    struct exfat_node* node = nullptr;
+    int rc = exfat_lookup(&hs.exfatFs, &node, p.c_str());
+    if (rc != 0) return rc;
+    if (node->attrib & EXFAT_ATTRIB_DIR) {
+        exfat_put_node(&hs.exfatFs, node);
+        return -EISDIR;
+    }
+    const int64_t size = static_cast<int64_t>(node->size);
+    if (sizeOut) *sizeOut = size;
+    if (len == 0 || offset >= size) {
+        exfat_put_node(&hs.exfatFs, node);
+        return 0;
+    }
+    const size_t want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(len), size - offset));
+    size_t total = 0;
+    while (total < want) {
+        if (isCancelRequested()) { total = 0; rc = -ECANCELED; break; }
+        ssize_t n = exfat_generic_pread(&hs.exfatFs, node, dst + total, want - total,
+                                        static_cast<off_t>(offset + static_cast<int64_t>(total)));
+        if (n < 0) { rc = -EIO; total = 0; break; }
+        if (n == 0) break;
+        total += static_cast<size_t>(n);
+    }
+    exfat_put_node(&hs.exfatFs, node);
+    return rc < 0 ? rc : static_cast<int>(total);
+}
+
+static int readRangeNtfs(HandleState& hs, const std::string& path, int64_t offset,
+                         uint8_t* dst, size_t len, int64_t* sizeOut) {
+    if (!hs.ntfsVol) return -EINVAL;
+    const std::string p = normalizePath(path);
+    ntfs_inode* ni = ntfs_pathname_to_inode(hs.ntfsVol, nullptr, p.c_str());
+    if (!ni) return -errno;
+    if (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) {
+        ntfs_inode_close(ni);
+        return -EISDIR;
+    }
+    ntfs_attr* na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+    if (!na) {
+        int e = errno ? errno : EIO;
+        ntfs_inode_close(ni);
+        return -e;
+    }
+    const int64_t size = na->data_size;
+    if (sizeOut) *sizeOut = size;
+    int result = 0;
+    if (len > 0 && offset < size) {
+        const size_t want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(len), size - offset));
+        size_t total = 0;
+        while (total < want) {
+            if (isCancelRequested()) { result = -ECANCELED; break; }
+            s64 n = ntfs_attr_pread(na, offset + static_cast<int64_t>(total),
+                                    static_cast<s64>(want - total), dst + total);
+            if (n < 0) { result = -EIO; break; }
+            if (n == 0) break;
+            total += static_cast<size_t>(n);
+        }
+        if (result == 0) result = static_cast<int>(total);
+    }
+    ntfs_attr_close(na);
+    ntfs_inode_close(ni);
+    return result;
+}
+
+static int readRangeFat(HandleState& hs, const std::string& path, int64_t offset,
+                        uint8_t* dst, size_t len, int64_t* sizeOut) {
+    if (!hs.fatMounted) return -EINVAL;
+    const std::string fp = fatDrivePath(hs.fatDrive, path);
+    FIL file{};
+    FRESULT fr = f_open(&file, fp.c_str(), FA_READ | FA_OPEN_EXISTING);
+    if (fr != FR_OK) return fatResultToErrno(fr);
+    const int64_t size = static_cast<int64_t>(f_size(&file));
+    if (sizeOut) *sizeOut = size;
+    int result = 0;
+    if (len > 0 && offset < size) {
+        fr = f_lseek(&file, static_cast<FSIZE_t>(offset));
+        if (fr != FR_OK) {
+            result = fatResultToErrno(fr);
+        } else {
+            const size_t want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(len), size - offset));
+            size_t total = 0;
+            while (total < want) {
+                if (isCancelRequested()) { result = -ECANCELED; break; }
+                UINT br = 0;
+                const UINT chunk = static_cast<UINT>(std::min<size_t>(want - total, 256 * 1024));
+                fr = f_read(&file, dst + total, chunk, &br);
+                if (fr != FR_OK) { result = fatResultToErrno(fr); break; }
+                if (br == 0) break;
+                total += br;
+            }
+            if (result == 0) result = static_cast<int>(total);
+        }
+    }
+    f_close(&file);
+    return result;
+}
+
+static int readRange(HandleState& hs, const std::string& path, int64_t offset,
+                     uint8_t* dst, size_t len, int64_t* sizeOut) {
+    if (offset < 0) return -EINVAL;
+    if (hs.fs == FsType::ExFat && hs.exfatMounted) return readRangeExfat(hs, path, offset, dst, len, sizeOut);
+    if (hs.fs == FsType::Fat && hs.fatMounted) return readRangeFat(hs, path, offset, dst, len, sizeOut);
+    if (hs.fs == FsType::Ntfs && hs.ntfsMounted) return readRangeNtfs(hs, path, offset, dst, len, sizeOut);
+    return -ENOTSUP;
 }
 
 int ensureExfatDirectoryPath(HandleState& hs, const std::string& parentPath) {
@@ -2095,6 +2401,12 @@ static void openVolumeVeraOrTrueCrypt(
                      protection, protectionPwd, protectionPim,
                      noKdf, noKeyfiles, vtype, false, false);
         return;
+    } catch (const VeraCrypt::ProtectionPasswordIncorrect&) {
+        // The main password was accepted; only the hidden-volume protection password is
+        // wrong. Retrying as TrueCrypt would hide that and report a misleading error.
+        throw;
+    } catch (const VeraCrypt::ProtectionPasswordKeyfilesIncorrect&) {
+        throw;
     } catch (const VeraCrypt::PasswordException&) {
         if (pim != 0 || isCancelRequested()) throw;
         LOGI("openVolume: VeraCrypt password rejected, retrying as TrueCrypt");
@@ -2413,13 +2725,16 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenFd(
     return out;
 }
 
+static bool flushUsbDeviceIfAny(const shared_ptr<VeraCrypt::Volume>& volume);
+
 JNIEXPORT void JNICALL
 Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcClose(JNIEnv *env, jobject /*thiz*/, jlong handle) {
     (void)env;
-    HandleState* hs = getHandle(handle);
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
     if (hs) {
         if (hs->exfatMounted) {
-            exfat_unmount(&hs->exfatFs);
+            exfat_unmount(&hs->exfatFs);   // flushes metadata
             hs->exfatMounted = false;
         }
         if (hs->fatMounted) {
@@ -2437,8 +2752,11 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcClose(JNIEnv *env
             hs->ntfsMounted = false;
         }
         hs->blockDev.reset();
+        // Ask the USB layer to flush the device write cache before we forget the volume.
+        flushUsbDeviceIfAny(hs->volume);
         hs->volume.reset();
         hs->file.reset();
+        hs->closed = true;
     }
     dropHandle(handle);
     LOGI("vcClose: handle %ld", handle);
@@ -2446,7 +2764,8 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcClose(JNIEnv *env
 
 JNIEXPORT jobjectArray JNICALL
 Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcList(JNIEnv *env, jobject /*thiz*/, jlong handle, jstring path) {
-    HandleState* hs = getHandle(handle);
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
     if (!hs) {
         jclass strCls = env->FindClass("java/lang/String");
         return env->NewObjectArray(0, strCls, nullptr);
@@ -2476,7 +2795,8 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcList(JNIEnv *env,
 
 JNIEXPORT jint JNICALL
 Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcReadFile(JNIEnv *env, jobject /*thiz*/, jlong handle, jstring path, jstring destPath) {
-    HandleState* hs = getHandle(handle);
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
     if (!hs) return -EINVAL;
     std::string p = jstringToUtf8(env, path);
     std::string dest = jstringToUtf8(env, destPath);
@@ -2491,7 +2811,8 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcReadFile(JNIEnv *
 
 JNIEXPORT jint JNICALL
 Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcWriteFile(JNIEnv *env, jobject /*thiz*/, jlong handle, jstring path, jstring srcPath) {
-    HandleState* hs = getHandle(handle);
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
     if (!hs) return -EINVAL;
     std::string p = jstringToUtf8(env, path);
     std::string src = jstringToUtf8(env, srcPath);
@@ -2506,7 +2827,8 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcWriteFile(JNIEnv 
 
 JNIEXPORT jint JNICALL
 Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcMkdir(JNIEnv *env, jobject /*thiz*/, jlong handle, jstring path) {
-    HandleState* hs = getHandle(handle);
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
     if (!hs) return -EINVAL;
     std::string p = jstringToUtf8(env, path);
     if (hs->fs == FsType::ExFat && hs->exfatMounted)
@@ -2520,7 +2842,8 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcMkdir(JNIEnv *env
 
 JNIEXPORT jint JNICALL
 Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcDelete(JNIEnv *env, jobject /*thiz*/, jlong handle, jstring path) {
-    HandleState* hs = getHandle(handle);
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
     if (!hs) return -EINVAL;
     std::string p = jstringToUtf8(env, path);
     if (hs->fs == FsType::ExFat && hs->exfatMounted)
@@ -2535,7 +2858,8 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcDelete(JNIEnv *en
 JNIEXPORT jint JNICALL
 Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcGetFsType(JNIEnv *env, jobject /*thiz*/, jlong handle) {
     (void)env;
-    HandleState* hs = getHandle(handle);
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
     if (!hs) return 0;
     switch (hs->fs) {
         case FsType::ExFat: return 1;
@@ -2548,7 +2872,8 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcGetFsType(JNIEnv 
 JNIEXPORT jboolean JNICALL
 Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcIsReadOnly(JNIEnv *env, jobject /*thiz*/, jlong handle) {
     (void)env;
-    HandleState* hs = getHandle(handle);
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
     if (!hs) return JNI_FALSE;
     return hs->readOnly ? JNI_TRUE : JNI_FALSE;
 }
@@ -2556,7 +2881,8 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcIsReadOnly(JNIEnv
 JNIEXPORT jint JNICALL
 Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcGetMountWarning(JNIEnv *env, jobject /*thiz*/, jlong handle) {
     (void)env;
-    HandleState* hs = getHandle(handle);
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
     if (!hs) return VC_MOUNT_WARNING_NONE;
     return hs->mountWarning;
 }
@@ -2630,11 +2956,58 @@ public:
     jobject   jReader = nullptr;  // global ref to UsbMassStorage
     jmethodID jRead   = nullptr;
     jmethodID jWrite  = nullptr;
+    jmethodID jFlush  = nullptr;  // optional: UsbMassStorage.flush()Z
     jlong     usbTotalSectors        = 0;
     jint      usbSectorSize          = 0;
     jlong     usbPartitionStartSector = 0;  // non-zero for partition-based volumes
 
     using VeraCrypt::Volume::Open;
+
+    ~UsbVolume() override { releaseReader(); }
+
+    // The global reference used to leak when a drive was unmounted, which kept the
+    // UsbMassStorage (and its UsbDeviceConnection) alive after "Lock / Unmount".
+    void releaseReader() {
+        if (!jReader) return;
+        JNIEnv* env = currentJniEnv();
+        if (env) env->DeleteGlobalRef(jReader);
+        jReader = nullptr;
+    }
+
+    // Raw (still encrypted) sectors straight from the device. Returns empty on failure.
+    std::vector<uint8_t> rawRead(JNIEnv* jenv, uint64 diskLba, uint64 sectorCount) {
+        std::vector<uint8_t> out;
+        jbyteArray arr = (jbyteArray)jenv->CallObjectMethod(
+            jReader, jRead, (jlong)diskLba, (jint)sectorCount);
+        if (jenv->ExceptionCheck()) {   // a pending Java exception would poison later JNI calls
+            jenv->ExceptionClear();
+            return out;
+        }
+        if (!arr) return out;
+        jsize len = jenv->GetArrayLength(arr);
+        out.resize(static_cast<size_t>(len));
+        jenv->GetByteArrayRegion(arr, 0, len, reinterpret_cast<jbyte*>(out.data()));
+        jenv->DeleteLocalRef(arr);
+        return out;
+    }
+
+    bool rawWrite(JNIEnv* jenv, uint64 diskLba, const uint8_t* data, size_t len) {
+        jbyteArray arr = jenv->NewByteArray((jsize)len);
+        if (!arr) { if (jenv->ExceptionCheck()) jenv->ExceptionClear(); return false; }
+        jenv->SetByteArrayRegion(arr, 0, (jsize)len, reinterpret_cast<const jbyte*>(data));
+        jboolean ok = jenv->CallBooleanMethod(jReader, jWrite, (jlong)diskLba, arr);
+        jenv->DeleteLocalRef(arr);
+        if (jenv->ExceptionCheck()) { jenv->ExceptionClear(); return false; }
+        return ok == JNI_TRUE;
+    }
+
+    bool flushDevice() {
+        JNIEnv* jenv = (jReader && jFlush) ? currentJniEnv() : nullptr;
+        if (!jenv) return true;   // nothing to flush
+        jboolean ok = jenv->CallBooleanMethod(jReader, jFlush);
+        if (jenv->ExceptionCheck()) { jenv->ExceptionClear(); return false; }
+        return ok == JNI_TRUE;
+    }
 
     void ReadSectors(const VeraCrypt::BufferPtr& buffer, uint64 byteOffset) override {
         JNIEnv* jenv = jReader ? currentJniEnv() : nullptr;
@@ -2645,6 +3018,11 @@ public:
         }
         uint64 length = buffer.Size();
         if (length == 0) return;
+        // Same validation as VeraCrypt::Volume::ReadSectors, plus an upper bound so a
+        // filesystem bug can never make us read outside the volume's data area.
+        if (length % SectorSize != 0 || byteOffset % SectorSize != 0
+            || byteOffset + length > VolumeDataSize)
+            throw VeraCrypt::ParameterIncorrect(SRC_POS);
 
         // Compute the absolute byte offset on the USB drive.
         // VolumeDataOffset is the byte offset where the data region starts.
@@ -2658,28 +3036,19 @@ public:
         uint64 diskStartSector = static_cast<uint64>(usbPartitionStartSector) + startSector;
         uint64 diskSectorCount = endSector - startSector;
 
-        jbyteArray arr = (jbyteArray)jenv->CallObjectMethod(
-            jReader, jRead,
-            (jlong)diskStartSector, (jint)diskSectorCount);
-        if (!arr) throw VeraCrypt::MissingVolumeData(SRC_POS);
-
-        jsize arrLen = jenv->GetArrayLength(arr);
-        if ((uint64)arrLen < length + offsetInFirst) {
-            jenv->DeleteLocalRef(arr);
-            throw VeraCrypt::MissingVolumeData(SRC_POS);
-        }
-
-        jenv->GetByteArrayRegion(arr, (jsize)offsetInFirst, (jsize)length,
-                                 reinterpret_cast<jbyte*>(buffer.Get()));
-        jenv->DeleteLocalRef(arr);
+        std::vector<uint8_t> raw = rawRead(jenv, diskStartSector, diskSectorCount);
+        if (raw.size() < length + offsetInFirst) throw VeraCrypt::MissingVolumeData(SRC_POS);
+        std::memcpy(buffer.Get(), raw.data() + offsetInFirst, static_cast<size_t>(length));
 
         // Decrypt in-place (byteOffset and length are guaranteed sector-aligned)
-        if (length > 0) {
-            uint64 hostOffset = VolumeDataOffset + byteOffset;
-            EA->DecryptSectors(buffer.Get(),
-                               hostOffset / SectorSize,
-                               length / SectorSize,
-                               SectorSize);
+        uint64 hostOffset = VolumeDataOffset + byteOffset;
+        if (EncryptionNotCompleted) {
+            if (hostOffset < EncryptedDataSize) {
+                uint64 encLen = std::min<uint64>(length, EncryptedDataSize - hostOffset);
+                EA->DecryptSectors(buffer.Get(), hostOffset / SectorSize, encLen / SectorSize, SectorSize);
+            }
+        } else {
+            EA->DecryptSectors(buffer.Get(), hostOffset / SectorSize, length / SectorSize, SectorSize);
         }
         TotalDataRead += length;
     }
@@ -2692,29 +3061,47 @@ public:
         }
         uint64 length = buffer.Size();
         if (length == 0) return;
+        if (length % SectorSize != 0 || byteOffset % SectorSize != 0
+            || byteOffset + length > VolumeDataSize)
+            throw VeraCrypt::ParameterIncorrect(SRC_POS);
         if (Protection == VeraCrypt::VolumeProtection::ReadOnly)
             throw VeraCrypt::VolumeReadOnly(SRC_POS);
         if (HiddenVolumeProtectionTriggered)
             throw VeraCrypt::VolumeProtected(SRC_POS);
 
+        uint64 hostOffset = VolumeDataOffset + byteOffset;
+
+        // HIDDEN VOLUME PROTECTION. This override used to bypass the check that
+        // VeraCrypt::Volume::WriteSectors performs, so mounting the outer volume of a USB
+        // drive read/write could silently overwrite the hidden volume. A write that touches
+        // the protected range now latches HiddenVolumeProtectionTriggered and is refused,
+        // exactly like desktop VeraCrypt.
+        if (Protection == VeraCrypt::VolumeProtection::HiddenVolumeReadOnly)
+            CheckProtectedRange(hostOffset, length);
+
         // Encrypt a copy
         VeraCrypt::SecureBuffer encBuf(length);
         encBuf.CopyFrom(buffer);
-        uint64 hostOffset = VolumeDataOffset + byteOffset;
-        EA->EncryptSectors(encBuf.Ptr(),
-                           hostOffset / SectorSize,
-                           length / SectorSize,
-                           SectorSize);
+        EA->EncryptSectors(encBuf.Ptr(), hostOffset / SectorSize, length / SectorSize, SectorSize);
 
-        // Compute USB sectors and write (add partition offset for disk-relative LBA)
-        uint64 startSector = static_cast<uint64>(usbPartitionStartSector)
-                           + hostOffset / static_cast<uint64>(usbSectorSize);
-        jbyteArray arr = jenv->NewByteArray((jsize)length);
-        jenv->SetByteArrayRegion(arr, 0, (jsize)length,
-                                 reinterpret_cast<const jbyte*>(encBuf.Ptr()));
-        jboolean ok = jenv->CallBooleanMethod(jReader, jWrite, (jlong)startSector, arr);
-        jenv->DeleteLocalRef(arr);
-        if (ok != JNI_TRUE) throw VeraCrypt::MissingVolumeData(SRC_POS);
+        const uint64 usbSec = static_cast<uint64>(usbSectorSize);
+        const uint64 first  = hostOffset / usbSec;
+        const uint64 last   = (hostOffset + length + usbSec - 1) / usbSec;
+        const uint64 diskLba = static_cast<uint64>(usbPartitionStartSector) + first;
+
+        if (hostOffset % usbSec == 0 && length % usbSec == 0) {
+            if (!rawWrite(jenv, diskLba, encBuf.Ptr(), static_cast<size_t>(length)))
+                throw VeraCrypt::MissingVolumeData(SRC_POS);
+        } else {
+            // The VeraCrypt sector is smaller than the drive's physical sector (e.g. a
+            // 512-byte-sector volume on a 4Kn drive). Read-modify-write whole device
+            // sectors instead of silently writing nothing.
+            std::vector<uint8_t> blockBuf = rawRead(jenv, diskLba, last - first);
+            if (blockBuf.size() != (last - first) * usbSec) throw VeraCrypt::MissingVolumeData(SRC_POS);
+            std::memcpy(blockBuf.data() + (hostOffset - first * usbSec), encBuf.Ptr(), static_cast<size_t>(length));
+            if (!rawWrite(jenv, diskLba, blockBuf.data(), blockBuf.size()))
+                throw VeraCrypt::MissingVolumeData(SRC_POS);
+        }
 
         TotalDataWritten += length;
         uint64 writeEnd = byteOffset + length;
@@ -2722,11 +3109,17 @@ public:
     }
 };
 
+static bool flushUsbDeviceIfAny(const shared_ptr<VeraCrypt::Volume>& volume) {
+    auto usb = std::dynamic_pointer_cast<UsbVolume>(volume);
+    return usb ? usb->flushDevice() : true;
+}
+
 // Helper: read sectorCount sectors from USB via JNI readSectors method.
 static std::vector<uint8_t> usbReadSectorsJni(JNIEnv* env, jobject reader,
                                                jmethodID readMethod,
                                                jlong lba, jint count, int sectorSize) {
     jbyteArray arr = (jbyteArray)env->CallObjectMethod(reader, readMethod, lba, count);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return {}; }
     if (!arr) return {};
     jsize len = env->GetArrayLength(arr);
     std::vector<uint8_t> buf(static_cast<size_t>(len));
@@ -2798,13 +3191,14 @@ static std::vector<UsbPartitionEntry> scanUsbPartitions(
 // cancelRc() if cancelled, 0 on other errors.
 static jlong tryOpenUsbVolume(
         JNIEnv* env,
-        jobject sectorReader, jmethodID readMethod, jmethodID writeMethod,
+        jobject sectorReader, jmethodID readMethod, jmethodID writeMethod, jmethodID flushMethod,
         jlong diskPartStartSector, jlong partSectorCount, jint sectorSize,
         const std::vector<uint8_t>& frontData, const std::vector<uint8_t>& backData,
         shared_ptr<VeraCrypt::VolumePassword> pwd, jint pim,
         VeraCrypt::VolumeProtection::Enum protection,
+        shared_ptr<VeraCrypt::VolumePassword> protectionPwd, jint protectionPim,
         VeraCrypt::VolumeType::Enum vtype,
-        jboolean hidden, jboolean readOnly) {
+        jboolean readOnly) {
 
     const int HEADER_SECTORS = 1024;
     const jlong HEADER_BYTES = static_cast<jlong>(HEADER_SECTORS) * sectorSize;
@@ -2837,27 +3231,26 @@ static jlong tryOpenUsbVolume(
     auto usbVol = make_shared<UsbVolume>();
     try {
         openVolumeVeraOrTrueCrypt(usbVol, headerFile, pwd, pim, protection,
-                                  shared_ptr<VeraCrypt::VolumePassword>(), 0, vtype);
+                                  protectionPwd, protectionPim, vtype);
     } catch (const VeraCrypt::SystemException& e) {
-        ::close(memFd);
+        // NOTE: headerFile owns memFd (AssignSystemHandle(fd, false)) and closes it when it
+        // goes out of scope. Closing it here as well used to double-close the descriptor.
         if (e.GetErrorCode() == ECANCELED || isCancelRequested()) return cancelRc();
         LOGE("tryOpenUsbVolume system error at lba=%lld: %s",
              (long long)diskPartStartSector, e.what());
         return 0;
     } catch (const VeraCrypt::ProtectionPasswordIncorrect& e) {
-        ::close(memFd);
+        return VC_ERR_OPEN_PROTECTION_PASSWORD;
+    } catch (const VeraCrypt::ProtectionPasswordKeyfilesIncorrect& e) {
         return VC_ERR_OPEN_PROTECTION_PASSWORD;
     } catch (const VeraCrypt::PasswordException& e) {
-        ::close(memFd);
         LOGI("tryOpenUsbVolume: password mismatch at lba=%lld", (long long)diskPartStartSector);
         return VC_ERR_OPEN_PASSWORD;
     } catch (const VeraCrypt::Exception& e) {
-        ::close(memFd);
         LOGE("tryOpenUsbVolume VC error at lba=%lld: %s",
              (long long)diskPartStartSector, e.what());
         return 0;
     } catch (...) {
-        ::close(memFd);
         return 0;
     }
 
@@ -2867,12 +3260,14 @@ static jlong tryOpenUsbVolume(
     usbVol->jReader               = globalReader;
     usbVol->jRead                 = readMethod;
     usbVol->jWrite                = writeMethod;
+    usbVol->jFlush                = flushMethod;
     usbVol->usbTotalSectors       = partSectorCount;
     usbVol->usbSectorSize         = sectorSize;
     usbVol->usbPartitionStartSector = diskPartStartSector;
 
     auto state        = std::make_unique<HandleState>();
-    state->hidden     = (bool)hidden;
+    // Report what was actually opened (matters for auto-detect mode).
+    state->hidden     = (usbVol->GetType() == VeraCrypt::VolumeType::Hidden);
     state->readOnly   = (bool)readOnly;
     state->volume     = usbVol;
     state->file       = headerFile;
@@ -2934,7 +3329,7 @@ static jlong tryOpenUsbVolume(
     }
 
     if (!mounted) {
-        env->DeleteGlobalRef(globalReader);
+        usbVol->releaseReader();   // owns (and deletes) the global ref
         if (isCancelRequested() || errno == ECANCELED) return cancelRc();
         LOGE("tryOpenUsbVolume: filesystem mount failed at lba=%lld",
              (long long)diskPartStartSector);
@@ -2947,6 +3342,26 @@ static jlong tryOpenUsbVolume(
     return static_cast<jlong>(h);
 }
 
+// A partition that starts with a recognisable plain filesystem boot sector cannot be a
+// VeraCrypt volume (a VeraCrypt header is indistinguishable from random data), so we skip
+// it instead of paying for a full header-KDF attempt on every EFI/NTFS/FAT partition.
+static bool looksLikePlainFilesystem(const std::vector<uint8_t>& front) {
+    if (front.size() < 512) return false;
+    const uint8_t* b = front.data();
+    if (std::memcmp(b + 3, "NTFS    ", 8) == 0) return true;
+    if (std::memcmp(b + 3, "EXFAT   ", 8) == 0) return true;
+    const bool bootSig = b[510] == 0x55 && b[511] == 0xAA;
+    const bool jump = b[0] == 0xEB || b[0] == 0xE9;
+    if (bootSig && jump) {
+        if (std::memcmp(b + 0x52, "FAT32   ", 8) == 0) return true;
+        if (std::memcmp(b + 0x36, "FAT12   ", 8) == 0 || std::memcmp(b + 0x36, "FAT16   ", 8) == 0) return true;
+    }
+    return false;
+}
+
+// volumeType: 0 = standard/outer, 1 = hidden, 2 = auto-detect (try standard, then hidden).
+// Hidden-volume protection (protectionPassword non-empty) only makes sense for an outer
+// volume that is mounted read/write.
 JNIEXPORT jlong JNICALL
 Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
         JNIEnv* env, jobject /*thiz*/,
@@ -2955,8 +3370,12 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
         jint    sectorSize,
         jbyteArray password,
         jint    pim,
-        jboolean hidden,
-        jboolean readOnly) {
+        jint    volumeType,
+        jboolean readOnly,
+        jobjectArray keyfilePaths,
+        jbyteArray protectionPassword,
+        jint    protectionPim,
+        jobjectArray protectionKeyfilePaths) {
 
     if (!sectorReader || totalSectors <= 0 || sectorSize <= 0) return 0;
     if (throwIfCanceled()) return cancelRc();
@@ -2965,7 +3384,10 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
     if (!readerClass) return 0;
     jmethodID readMethod  = env->GetMethodID(readerClass, "readSectors",  "(JI)[B");
     jmethodID writeMethod = env->GetMethodID(readerClass, "writeSectors", "(J[B)Z");
+    jmethodID flushMethod = env->GetMethodID(readerClass, "flush", "()Z");
+    if (!flushMethod && env->ExceptionCheck()) env->ExceptionClear();   // optional
     if (!readMethod || !writeMethod) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
         LOGE("vcOpenUsbDrive: cannot find readSectors/writeSectors on sectorReader");
         return 0;
     }
@@ -2990,17 +3412,39 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
     }
 
     auto pwdBytes = jbytes(env, password);
+    auto protBytes = jbytes(env, protectionPassword);
+    auto keyfiles = jstrings(env, keyfilePaths);
+    auto protKeyfiles = jstrings(env, protectionKeyfilePaths);
     if (throwIfCanceled()) return cancelRc();
-    auto pwd = make_shared<VeraCrypt::VolumePassword>(pwdBytes.data(), pwdBytes.size());
-    std::fill(pwdBytes.begin(), pwdBytes.end(), 0);
-    if (!pwd || pwd->Size() < 1) return 0;
 
-    VeraCrypt::VolumeProtection::Enum protection =
-        (bool)readOnly ? VeraCrypt::VolumeProtection::ReadOnly
-                       : VeraCrypt::VolumeProtection::None;
+    shared_ptr<VeraCrypt::VolumePassword> pwd =
+        make_shared<VeraCrypt::VolumePassword>(pwdBytes.data(), pwdBytes.size());
+    std::fill(pwdBytes.begin(), pwdBytes.end(), 0);
+    pwd = applyKeyfilesToPassword(pwd, keyfiles);
+    if (!pwd || pwd->Size() < 1) {
+        std::fill(protBytes.begin(), protBytes.end(), 0);
+        return 0;
+    }
+
+    shared_ptr<VeraCrypt::VolumePassword> protectionPwd;
+    VeraCrypt::VolumeProtection::Enum protection = VeraCrypt::VolumeProtection::None;
+    if ((bool)readOnly) {
+        protection = VeraCrypt::VolumeProtection::ReadOnly;
+    } else if (volumeType != 1 && (!protBytes.empty() || !protKeyfiles.empty())) {
+        protectionPwd = make_shared<VeraCrypt::VolumePassword>(protBytes.data(), protBytes.size());
+        protectionPwd = applyKeyfilesToPassword(protectionPwd, protKeyfiles);
+        if (!protectionPwd || protectionPwd->Size() < 1) {
+            std::fill(protBytes.begin(), protBytes.end(), 0);
+            return 0;
+        }
+        protection = VeraCrypt::VolumeProtection::HiddenVolumeReadOnly;
+    }
+    std::fill(protBytes.begin(), protBytes.end(), 0);
+
     VeraCrypt::VolumeType::Enum vtype =
-        (bool)hidden ? VeraCrypt::VolumeType::Hidden
-                     : VeraCrypt::VolumeType::Normal;
+        volumeType == 1 ? VeraCrypt::VolumeType::Hidden :
+        volumeType == 2 ? VeraCrypt::VolumeType::Unknown :
+                          VeraCrypt::VolumeType::Normal;
 
     // ── Try 1: scan MBR/GPT for partitions (most common: Windows encrypts a partition) ──
     auto partitions = scanUsbPartitions(diskFront, sectorSize);
@@ -3016,6 +3460,11 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
         auto partFront = usbReadSectorsJni(env, sectorReader, readMethod,
                                            p.startLba, HEADER_SECTORS, sectorSize);
         if (partFront.empty()) continue;
+        if (looksLikePlainFilesystem(partFront)) {
+            LOGI("vcOpenUsbDrive: partition at lba=%lld is a plain filesystem, skipping",
+                 (long long)p.startLba);
+            continue;
+        }
 
         jlong partBackLba = p.startLba + p.sectorCount - static_cast<jlong>(HEADER_SECTORS);
         if (partBackLba < p.startLba) partBackLba = p.startLba;
@@ -3023,10 +3472,11 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
                                           partBackLba, HEADER_SECTORS, sectorSize);
         if (partBack.empty()) continue;
 
-        result = tryOpenUsbVolume(env, sectorReader, readMethod, writeMethod,
+        result = tryOpenUsbVolume(env, sectorReader, readMethod, writeMethod, flushMethod,
                                   p.startLba, p.sectorCount, sectorSize,
                                   partFront, partBack,
-                                  pwd, pim, protection, vtype, hidden, readOnly);
+                                  pwd, pim, protection, protectionPwd, protectionPim,
+                                  vtype, readOnly);
         if (result > 0) return result;
         if (result == VC_ERR_OPEN_PASSWORD) continue;
         return result;
@@ -3035,15 +3485,115 @@ Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcOpenUsbDrive(
     // ── Try 2: whole-drive fallback (no partition table, or all partitions failed) ──
     if (throwIfCanceled()) return cancelRc();
     LOGI("vcOpenUsbDrive: partition scan gave no match, trying whole-drive");
-    result = tryOpenUsbVolume(env, sectorReader, readMethod, writeMethod,
+    result = tryOpenUsbVolume(env, sectorReader, readMethod, writeMethod, flushMethod,
                               0, totalSectors, sectorSize,
                               diskFront, diskBack,
-                              pwd, pim, protection, vtype, hidden, readOnly);
+                              pwd, pim, protection, protectionPwd, protectionPim,
+                              vtype, readOnly);
     if (result > 0) return result;
+    if (result == VC_ERR_OPEN_PROTECTION_PASSWORD) return result;
 
     LOGE("vcOpenUsbDrive: no VeraCrypt volume found (tried %zu partition(s) + whole-drive)",
          partitions.size());
     return VC_ERR_OPEN_PASSWORD;
+}
+
+// ── Listing / ranged reads / state queries used by the media gallery ───────────
+
+JNIEXPORT jobjectArray JNICALL
+Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcListDetailed(
+        JNIEnv* env, jobject /*thiz*/, jlong handle, jstring path) {
+    jclass strCls = env->FindClass("java/lang/String");
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
+    if (!hs) return nullptr;   // null == error / closed (an empty array means an empty folder)
+    std::vector<DetailedEntry> entries;
+    int rc = listDetailed(*hs, jstringToUtf8(env, path), entries);
+    if (rc != 0) {
+        LOGE("vcListDetailed failed: %d", rc);
+        return nullptr;
+    }
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(entries.size()), strCls, nullptr);
+    if (!arr) return nullptr;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const DetailedEntry& e = entries[i];
+        std::string line = std::string(e.isDir ? "d" : "f") + "\t" + std::to_string(e.size) + "\t" +
+                           std::to_string(e.mtimeSec) + "\t" + e.name;
+        jstring js = env->NewStringUTF(line.c_str());
+        if (!js) { env->ExceptionClear(); continue; }
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i), js);
+        env->DeleteLocalRef(js);
+    }
+    return arr;
+}
+
+JNIEXPORT jlong JNICALL
+Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcFileSize(
+        JNIEnv* env, jobject /*thiz*/, jlong handle, jstring path) {
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
+    if (!hs) return -EINVAL;
+    int64_t size = -1;
+    int rc = readRange(*hs, jstringToUtf8(env, path), 0, nullptr, 0, &size);
+    if (rc < 0) return rc;
+    return static_cast<jlong>(size);
+}
+
+// Returns bytes copied into `dst` (0 = EOF) or a negative errno.
+JNIEXPORT jint JNICALL
+Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcReadRange(
+        JNIEnv* env, jobject /*thiz*/, jlong handle, jstring path, jlong offset,
+        jbyteArray dst, jint dstOffset, jint length) {
+    if (!dst || length < 0 || dstOffset < 0) return -EINVAL;
+    const jsize cap = env->GetArrayLength(dst);
+    if (static_cast<jlong>(dstOffset) + length > cap) return -EINVAL;
+    if (length == 0) return 0;
+    const size_t want = std::min<size_t>(static_cast<size_t>(length), 4u * 1024 * 1024);
+
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
+    if (!hs) return -EINVAL;
+
+    // Not GetPrimitiveArrayCritical: the filesystem layer calls back into Java for USB I/O.
+    std::vector<uint8_t> tmp(want);
+    int64_t size = 0;
+    int n = readRange(*hs, jstringToUtf8(env, path), static_cast<int64_t>(offset),
+                      tmp.data(), want, &size);
+    if (n > 0) {
+        env->SetByteArrayRegion(dst, dstOffset, n, reinterpret_cast<const jbyte*>(tmp.data()));
+    }
+    return n;
+}
+
+// 0 = no hidden-volume protection, 1 = active, 2 = triggered (a write hit the hidden
+// volume and was blocked; the volume refuses further writes until remounted).
+JNIEXPORT jint JNICALL
+Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcGetProtectionState(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
+    if (!hs || !hs->volume) return 0;
+    if (hs->volume->GetProtectionType() != VeraCrypt::VolumeProtection::HiddenVolumeReadOnly) return 0;
+    return hs->volume->IsHiddenVolumeProtectionTriggered() ? 2 : 1;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcIsHiddenVolume(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
+    return (hs && hs->hidden) ? JNI_TRUE : JNI_FALSE;
+}
+
+// Flush filesystem metadata and (for USB) ask the device to write out its cache.
+JNIEXPORT jint JNICALL
+Java_dev_alsatianconsulting_cryptocontainer_jni_CryptoNative_vcFlush(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    HandleGuard hguard(handle);
+    HandleState* hs = hguard.get();
+    if (!hs) return -EINVAL;
+    if (hs->exfatMounted) exfat_flush(&hs->exfatFs);
+    return flushUsbDeviceIfAny(hs->volume) ? 0 : -EIO;
 }
 
 } // extern "C"

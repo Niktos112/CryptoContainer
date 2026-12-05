@@ -69,8 +69,11 @@ object CryptoNative {
      * Open a VeraCrypt volume on a USB mass storage device.
      *
      * [sectorReader] must be a [dev.alsatianconsulting.cryptocontainer.usb.UsbMassStorage]
-     * instance. The native layer will call its readSectors(lba: Long, count: Int): ByteArray?
-     * and writeSectors(lba: Long, data: ByteArray): Boolean methods via JNI for all sector I/O.
+     * (readSectors / writeSectors / flush are called back via JNI).
+     *
+     * [volumeType]: 0 = standard/outer, 1 = hidden, 2 = auto-detect (standard, then hidden).
+     * Hidden-volume protection is requested by passing a non-empty [protectionPassword]
+     * and/or [protectionKeyfilePaths]; it only applies to a read/write standard volume.
      *
      * Returns a positive handle on success, or a negative error code on failure:
      *   -1001 = wrong password / not a VeraCrypt volume
@@ -82,7 +85,26 @@ object CryptoNative {
         sectorSize: Int,
         password: ByteArray,
         pim: Int,
-        hidden: Boolean,
-        readOnly: Boolean
+        volumeType: Int,
+        readOnly: Boolean,
+        keyfilePaths: Array<String>,
+        protectionPassword: ByteArray,
+        protectionPim: Int,
+        protectionKeyfilePaths: Array<String>
     ): Long
+
+    /**
+     * Detailed directory listing. Each entry is `"<d|f>\t<size>\t<mtimeEpochSec>\t<name>"`.
+     * Returns null on error (an empty array is a genuinely empty folder).
+     */
+    external fun vcListDetailed(handle: Long, path: String): Array<String>?
+    /** File size in bytes, or a negative errno. */
+    external fun vcFileSize(handle: Long, path: String): Long
+    /** Random-access read. Returns bytes copied (0 = EOF) or a negative errno. */
+    external fun vcReadRange(handle: Long, path: String, offset: Long, dst: ByteArray, dstOffset: Int, length: Int): Int
+    /** 0 = no hidden-volume protection, 1 = active, 2 = triggered (write was blocked). */
+    external fun vcGetProtectionState(handle: Long): Int
+    external fun vcIsHiddenVolume(handle: Long): Boolean
+    /** Flush filesystem metadata and the USB device write cache. 0 on success. */
+    external fun vcFlush(handle: Long): Int
 }

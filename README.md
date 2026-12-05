@@ -16,6 +16,23 @@ CryptoContainer is an Android 14+ app for people who need VeraCrypt containers a
 - **Read-only mode**: force a read-only open to prevent accidental writes.
 - **Provider-backed access**: expose mounted container contents to other Android apps through the Android document provider API while the container is open.
 
+### External (USB) Drives: Hidden Volumes and Safe Handling
+
+- **Unlock options**: auto-detect (outer, then hidden, from the password alone), or force outer / hidden; PIM and keyfiles supported.
+- **Read-only by default**: nothing on the drive can change unless you switch to read/write.
+- **Hidden-volume protection**: when mounting an outer volume read/write you can supply the hidden volume's password (PIM, keyfiles). Any write that would touch the hidden volume is blocked instead of corrupting it, and the UI tells you if that happened.
+- **Safe removal**: *Lock / Unmount* flushes filesystem metadata and the drive's write cache, then reports when it is safe to unplug. Pulling the drive mid-session is detected and reported. The drive auto-locks after 10 minutes of inactivity.
+- **Large and picky drives**: drives over 2 TiB (16-byte SCSI commands), drives that need retries after attach (NOT READY / UNIT ATTENTION), transfer-size fallback, and BOT reset recovery.
+
+### Media Gallery (USB drives)
+
+Open it from the mounted-drive card. It crawls the drive in the background (results appear while scanning) and shows photos and videos in a grid with month sections, Photos/Videos filter, folder filter, sorting, adjustable grid size, and multi-select.
+
+- **Fast previews**: JPEGs use the embedded EXIF thumbnail (reads ~128 KiB) first and are refined to a proper decode once the cell settles; video frames are pulled by random-access reads, so only the header and one keyframe are decrypted. Scrolling away cancels pending work.
+- **Streaming playback**: tapping an item hands your video/photo app a seekable `content://` stream decrypted on demand. **No decrypted copy is written to phone storage.** Access is token-guarded, per-item, and revoked on lock.
+- **Share / Save to phone** for selected items (Save decrypts in chunks straight into a folder you choose).
+- **Privacy**: thumbnails live only in an in-memory cache and are wiped on lock; the app window is `FLAG_SECURE`.
+
 ### AESCrypt File Operations
 
 - **Encrypt files**: encrypt any file to AESCrypt-compatible `.aes` format using a password.

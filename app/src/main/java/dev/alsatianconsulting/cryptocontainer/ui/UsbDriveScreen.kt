@@ -42,7 +42,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import dev.alsatianconsulting.cryptocontainer.usb.HiddenProtection
 import dev.alsatianconsulting.cryptocontainer.usb.UsbDriveManager
+import dev.alsatianconsulting.cryptocontainer.usb.UsbMountOptions
 import dev.alsatianconsulting.cryptocontainer.usb.UsbDriveState
 import dev.alsatianconsulting.cryptocontainer.util.contentDisplayName
 import dev.alsatianconsulting.cryptocontainer.util.copyUriToFile
@@ -58,8 +60,24 @@ fun UsbDriveScreen(
     usbDriveManager: UsbDriveManager
 ) {
     val state by usbDriveManager.state.collectAsState()
+    val notice by usbDriveManager.notice.collectAsState()
     val scope  = rememberCoroutineScope()
     val context = LocalContext.current
+    var galleryOpen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    if (state !is UsbDriveState.Mounted && galleryOpen) galleryOpen = false
+
+    val mountedState = state as? UsbDriveState.Mounted
+    val controller = usbDriveManager.gallery
+    if (galleryOpen && mountedState != null && controller != null) {
+        // The gallery owns its own scrolling grid, so it must not sit inside verticalScroll.
+        MediaGalleryScreen(
+            modifier = modifier.fillMaxSize(),
+            controller = controller,
+            driveLabel = mountedState.label,
+            onBack = { galleryOpen = false }
+        )
+        return
+    }
 
     Column(
         modifier = modifier
@@ -68,6 +86,18 @@ fun UsbDriveScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        notice?.let { msg ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(msg, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    OutlinedButton(onClick = { usbDriveManager.clearNotice() }) { Text("OK") }
+                }
+            }
+        }
         Text(
             text = "USB VeraCrypt Drive",
             style = MaterialTheme.typography.headlineSmall,
@@ -92,10 +122,8 @@ fun UsbDriveScreen(
                     name          = s.name,
                     hasPermission = usbDriveManager.hasPermission(s.device),
                     onRequestPermission = { usbDriveManager.requestPermission(s.device) },
-                    onMount = { password, pim, hidden, readOnly ->
-                        scope.launch {
-                            usbDriveManager.mount(s.device, password, pim, hidden, readOnly)
-                        }
+                    onMount = { password, options ->
+                        scope.launch { usbDriveManager.mount(s.device, password, options) }
                     }
                 )
             }
@@ -118,7 +146,14 @@ fun UsbDriveScreen(
                     label      = s.label,
                     blockCount = s.blockCount,
                     blockSize  = s.blockSize,
-                    onLock     = { usbDriveManager.close() }
+                    hidden     = s.hidden,
+                    readOnly   = s.readOnly,
+                    protection = s.protection,
+                    onLock     = { usbDriveManager.close() },
+                    onGallery  = {
+                        usbDriveManager.gallery?.startScan()
+                        galleryOpen = true
+                    }
                 )
                 HorizontalDivider()
                 UsbFileBrowser(
@@ -177,7 +212,7 @@ private fun DeviceAttachedCard(
     name: String,
     hasPermission: Boolean,
     onRequestPermission: () -> Unit,
-    onMount: (password: CharArray, pim: Int, hidden: Boolean, readOnly: Boolean) -> Unit
+    onMount: (password: CharArray, options: UsbMountOptions) -> Unit
 ) {
     var showUnlockDialog by remember { mutableStateOf(false) }
 
@@ -205,76 +240,14 @@ private fun DeviceAttachedCard(
     }
 
     if (showUnlockDialog) {
-        UnlockDialog(
+        UsbUnlockDialog(
             onDismiss = { showUnlockDialog = false },
-            onConfirm = { password, pim, hidden, readOnly ->
+            onConfirm = { password, options ->
                 showUnlockDialog = false
-                onMount(password, pim, hidden, readOnly)
+                onMount(password, options)
             }
         )
     }
-}
-
-@Composable
-private fun UnlockDialog(
-    onDismiss: () -> Unit,
-    onConfirm: (password: CharArray, pim: Int, hidden: Boolean, readOnly: Boolean) -> Unit
-) {
-    var passwordText by remember { mutableStateOf("") }
-    var pimText      by remember { mutableStateOf("") }
-    var hidden       by remember { mutableStateOf(false) }
-    var readOnly     by remember { mutableStateOf(false) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title   = { Text("Unlock USB VeraCrypt Drive") },
-        text    = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SecureTextField(
-                    value         = passwordText,
-                    onValueChange = { passwordText = it },
-                    label         = "Password",
-                    modifier      = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value         = pimText,
-                    onValueChange = { pimText = it.filter { c -> c.isDigit() } },
-                    label         = { Text("PIM (0 = default)") },
-                    singleLine    = true,
-                    modifier      = Modifier.fillMaxWidth()
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Hidden volume")
-                    Switch(checked = hidden, onCheckedChange = { hidden = it })
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Read-only")
-                    Switch(checked = readOnly, onCheckedChange = { readOnly = it })
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val pim = pimText.toIntOrNull() ?: 0
-                    onConfirm(passwordText.toCharArray(), pim, hidden, readOnly)
-                    passwordText = ""
-                },
-                enabled = passwordText.isNotEmpty()
-            ) { Text("Unlock") }
-        },
-        dismissButton = {
-            Button(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
 }
 
 @Composable
@@ -282,7 +255,11 @@ private fun MountedCard(
     label: String,
     blockCount: Long,
     blockSize: Int,
-    onLock: () -> Unit
+    hidden: Boolean,
+    readOnly: Boolean,
+    protection: HiddenProtection,
+    onLock: () -> Unit,
+    onGallery: () -> Unit
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -293,7 +270,25 @@ private fun MountedCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Text(
+                text = (if (hidden) "Hidden volume" else "Outer / standard volume") +
+                    " · " + (if (readOnly) "read-only" else "read/write"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            when (protection) {
+                HiddenProtection.ACTIVE -> Text(
+                    "Hidden volume protection is ON: writes that would damage it are blocked.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                HiddenProtection.TRIGGERED -> Text(
+                    "A write that would have damaged the hidden volume was BLOCKED. The drive is now " +
+                    "write-protected until you lock and unlock it again. Some of your last changes were not saved.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                HiddenProtection.NONE -> Unit
+            }
             Spacer(Modifier.height(12.dp))
+            Button(onClick = onGallery, modifier = Modifier.fillMaxWidth()) { Text("Open Media Gallery") }
+            Spacer(Modifier.height(8.dp))
             Button(
                 onClick = onLock,
                 colors  = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
@@ -360,13 +355,13 @@ private fun UsbFileBrowser(
                 else              -> "Imported $successCount, failed $failCount"
             }
 
-            entries = usbDriveManager.list(currentPath).toList()
+            entries = withContext(Dispatchers.IO) { usbDriveManager.list(currentPath).toList() }
         }
     }
 
     // Reset selection when directory changes
     androidx.compose.runtime.LaunchedEffect(currentPath) {
-        entries  = usbDriveManager.list(currentPath).toList()
+        entries  = withContext(Dispatchers.IO) { usbDriveManager.list(currentPath).toList() }
         selected = emptySet()
     }
 
